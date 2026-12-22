@@ -12,11 +12,6 @@ import (
 	"net/url"
 )
 
-// TODO - Ensure sent messages remain under this
-// Calculation: 1460 Byte = 1500 Byte - 20 Byte IP Header - 20 Byte TCP Header
-// const MaxMsgSize = 1460 // bytes
-const MaxRecvMsgSize = 64 * 1024 // 8 KB // TODO! - this is arbitrary. Need a better way to manage message sizes. I'm just setting this to be big enough for my mmo
-
 var ErrNetwork = errors.New("network error")
 var ErrDisconnected = errors.New("socket disconnected")
 var ErrClosed = errors.New("socket closed") // Indicates that the socket is closed. Currently if you get this error then it means the socket will never receive or send again!
@@ -50,12 +45,33 @@ type Pipe interface {
 	Transport() string
 }
 
-type pipeWrapper struct {
-	net.Conn
+// The connection underneath a pipe. This is the part of net.Conn that every transport can provide
+type rawConn interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	Close() error
+	LocalAddr() net.Addr
+	RemoteAddr() net.Addr
+}
+
+// A connection that already carries messages, as opposed to a stream of bytes. See newFramedPipe for those
+type messagePipe struct {
+	rawConn
 	transport string
 }
-func (p pipeWrapper) Transport() string {
+func (p messagePipe) Transport() string {
 	return p.transport
+}
+
+// An address that we only know as text
+type textAddr struct {
+	network, address string
+}
+func (a textAddr) Network() string {
+	return a.network
+}
+func (a textAddr) String() string {
+	return a.address
 }
 
 type Socket interface {
@@ -68,7 +84,13 @@ type Socket interface {
 
 	Connected() bool
 	Closed() bool
-	// Wait() // Wait for the connection to stabalize
+
+	// Blocks until the socket is connected. Returns ErrClosed if it closes instead
+	Wait() error
+	// Returns a channel that closes once the current connection is lost. It's already closed if the socket isn't connected
+	Disconnected() <-chan struct{}
+	// Returns a channel that closes once the socket is closed. Sockets from a listener close as soon as they lose their connection, because they can't reconnect
+	Done() <-chan struct{}
 
 	// Reads and clears the number egress bytes
 	ReadEgress() int64
@@ -87,8 +109,8 @@ type Socket interface {
 // - Dialer
 // --------------------------------------------------------------------------------
 func NewDialSocket(dialer Dialer) Socket {
-	sock := newDialSocket(dialer)
-	sock.triggerRedial(1 * time.Nanosecond)
+	sock := newPipeSocket(dialer)
+	go sock.runDialer()
 	return sock
 }
 
@@ -106,6 +128,10 @@ type DialAttempt struct {
 }
 
 func (d FallbackDialer) DialPipe(ctx context.Context) (Pipe, error) {
+	if len(d) == 0 {
+		return nil, errors.New("envoy: FallbackDialer has no attempts")
+	}
+
 	var errs []error
 	for i, attempt := range d {
 		attemptCtx, cancel := context.WithTimeout(ctx, attempt.Timeout)
@@ -145,7 +171,7 @@ type ListenConfig struct {
 	Url string   // Note: We only use the [scheme]://[host] portion of this
 	TlsConfig *tls.Config
 
-	HttpServer *http.Server // TODO - For Websockets only, maybe split up? - Note we have to wrap their Handler with our own handler!
+	HttpServer *http.Server // Optional, for websockets only. The listener takes it over: it replaces the Handler, and shuts the server down when it closes
 	OriginPatterns []string
 	IceServers []string
 	PublicIP string // WebRTC only: the IPv4 address clients reach the listener at. See rtcnet.ListenConfig
@@ -177,5 +203,39 @@ func (c *ListenConfig) Listen() (Listener, error) {
 		panic("Not implemented yet")
 	} else {
 		panic("Unsupported network")
+	}
+}
+
+// Sockets that a listener has set up, on their way to Accept
+type acceptQueue struct {
+	pending chan Socket
+	ctx context.Context // Canceled with the reason once the listener stops
+	cancel context.CancelCauseFunc
+}
+func newAcceptQueue() acceptQueue {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	return acceptQueue{
+		pending: make(chan Socket),
+		ctx: ctx,
+		cancel: cancel,
+	}
+}
+
+// Blocks until the pipe is accepted, or closes it if the listener stops first
+func (q *acceptQueue) push(pipe Pipe) {
+	sock := newAcceptedSocket(pipe)
+	select {
+	case q.pending <- sock:
+	case <-q.ctx.Done():
+		sock.Close()
+	}
+}
+
+func (q *acceptQueue) Accept() (Socket, error) {
+	select {
+	case sock := <-q.pending:
+		return sock, nil
+	case <-q.ctx.Done():
+		return nil, context.Cause(q.ctx)
 	}
 }

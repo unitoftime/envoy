@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"net/http"
-	"time"
 
 	"github.com/coder/websocket"
 )
@@ -22,5 +21,3 @@ func dialWs(ctx context.Context, url string, tlsConfig *tls.Config) (*websocket.
 	})
 	return wsConn, err
 }
-
-const redialHackDur = 1 * time.Second

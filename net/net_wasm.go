@@ -6,7 +6,6 @@ package net
 import (
 	"context"
 	"crypto/tls"
-	"time"
 
 	"github.com/coder/websocket"
 )
@@ -16,4 +15,7 @@ func dialWs(ctx context.Context, url string, tlsConfig *tls.Config) (*websocket.
 	return wsConn, err
 }
 
-const redialHackDur = 1 * time.Second
+// Note: The browser already queues every write itself, so there is nothing for us to wait on
+func queueWrites(conn rawConn, messages bool) rawConn {
+	return conn
+}

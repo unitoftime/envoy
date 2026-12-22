@@ -33,85 +33,6 @@ const (
 	wireTypeMessage
 )
 
-// // Internal serialization
-// var rpcSerdes serdes
-// func init() {
-// 	rpcSerdes = serdes{
-// 		// union: net.NewUnion(
-// 		// 	Request{},
-// 		// 	Response{},
-// 		// 	Message{},
-// 		// ),
-// 	}
-// }
-
-// type serdes struct {
-// 	// union *net.UnionBuilder
-// }
-// func (s *serdes) Marshal(v any) ([]byte, error) {
-// 	// return s.union.Serialize(v)
-
-// 	buf := NewBuffer(1024)
-
-// 	switch msgDat := m.Data.(type) {
-// 	case Request:
-// 		buf.WriteUint8(headerRequest)
-// 		// encodeRequest(buf, msgDat)
-// 		msgDat.EncodeCod(buf)
-// 	case Response:
-// 		buf.WriteUint8(headerResponse)
-// 		msgDat.EncodeCod(buf)
-// 	case Message:
-// 		buf.WriteUint8(headerMessage)
-// 		msgDat.EncodeCod(buf)
-// 	default:
-// 		panic(fmt.Errorf("Envoy internal: unknown type error: %T\n", msgDat))
-// 	}
-
-// 	return buf.Bytes(), nil
-// }
-// func (s *serdes) Unmarshal(dat []byte) (any, error) {
-// 	// return s.union.Deserialize(dat)
-
-// 	header := buf.ReadUint8()
-
-// 	var err error
-
-// 	switch header {
-// 	case headerRequest:
-// 		req := Request{}
-// 		err = req.DecodeCod(buf)
-// 		// err = decodeRequest(buf)
-// 	case headerResponse:
-// 		res := Response{}
-// 		err = res.DecodeCod(buf)
-// 		// m.Data, err = decodeResponse(buf)
-// 	case headerMessage:
-// 		msg := Message{}
-// 		err = msg.DecodeCod(buf)
-// 		// m.Data, err = decodeMessage(buf)
-// 	default:
-// 		err = fmt.Errorf("unknown header id: %d", header)
-// 	}
-// 	return err
-// }
-
-
-// Internal messages
-type Request struct {
-	Id uint32 // Tracks the request Id
-	Data []byte
-}
-
-type Response struct {
-	Id uint32 // Tracks the request Id
-	Data []byte
-}
-
-type Message struct {
-	Data []byte
-}
-
 // Internal interfaces
 type rpcClient interface {
 	doRpc(any, time.Duration) (any, error)
@@ -200,6 +121,8 @@ func (d RpcDef[Req, Resp]) RespType() any {
 	return resp
 }
 
+// Registers the handler. It runs on the connection's read loop, so nothing else is received until it returns
+// Warning: Because of that, the handler can't make a Call back over the same connection, as it would never receive the response. Use RegisterAsync for that
 func (d *RpcDef[Req, Resp]) Register(handler func(Req) Resp) {
 	d.handler = makeRpcHandler(handler)
 	d.async = false
@@ -367,8 +290,13 @@ func (c *Client[S, C]) Connect(sock net.Socket) {
 }
 
 func (c *Client[S, C]) Close() error {
-	// TODO - what to do about active calls and handlers?
+	// Note: This also fails the active calls, see doRpc
 	return c.sock.Close()
+}
+
+// Returns a channel that closes once the socket is closed. On the listener side that's as soon as the peer is gone
+func (c *Client[S, C]) Done() <-chan struct{} {
+	return c.sock.Done()
 }
 
 // TODO - get rid of this
@@ -398,16 +326,13 @@ func (c *Client[S, C]) start() {
 
 	go func() {
 		for {
-			if c.sock.Closed() {
-				return // sockets can never redial
+			err := c.sock.Wait()
+			if err != nil {
+				return // The socket is closed, so it will never reconnect
 			}
 
 			n, err := c.sock.Read(recvBuf)
-			if err != nil {
-				// TODO - I need a better way to wait if the socket is disconnected. If I remove the sleep then we will spin when disconnected
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
+			if err != nil { continue } // The connection was lost, so wait for the next one
 
 			if n == 0 { continue } // Empty message
 
@@ -430,31 +355,37 @@ func (c *Client[S, C]) start() {
 	}()
 }
 
+// Closes the socket if the calling goroutine is panicking. Must be deferred directly
+// Note: Handlers run on bytes that come off the wire, so a panic only closes the socket they came from. Otherwise one bad message would take down the whole process, with every other socket on it
+func (c *Client[S, C]) recoverAndClose() {
+	r := recover()
+	if r == nil { return }
+
+	logger.Error().
+		Any("recover", r).
+		Str("stack", string(debug.Stack())).
+		Msg("Envoy: Recovered from panic, closing socket")
+	c.sock.Close()
+}
+
 // Decodes and handles one received message
-// Note: The bytes come off the wire, so a panic in here only closes this socket. Otherwise one bad message would take down the whole process, with every other socket on it
 func (c *Client[S, C]) handleRecv(buf *Buffer) {
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Error().
-				Any("recover", r).
-				Str("stack", string(debug.Stack())).
-				Msg("Envoy: Recovered from panic, closing socket")
-			c.sock.Close()
+	defer c.recoverAndClose()
+
+	wireType, err := buf.ReadUint8()
+	if err != nil {
+		err = invalidMessage(err)
+	} else {
+		switch wireType {
+		case wireTypeRequest:
+			err = c.handleRequest(buf)
+		case wireTypeResponse:
+			err = c.handleResponse(buf)
+		case wireTypeMessage:
+			err = c.handleMessage(buf)
+		default:
+			err = fmt.Errorf("%w: unknown wire type %d", errInvalidMessage, wireType)
 		}
-	}()
-
-	wireType := buf.ReadUint8()
-
-	var err error
-	switch wireType {
-	case wireTypeRequest:
-		err = c.handleRequest(buf)
-	case wireTypeResponse:
-		err = c.handleResponse(buf)
-	case wireTypeMessage:
-		err = c.handleMessage(buf)
-	default:
-		err = fmt.Errorf("%w: unknown wire type %d", errInvalidMessage, wireType)
 	}
 	if err == nil { return }
 
@@ -527,6 +458,8 @@ func (c *Client[S, C]) handleRequest(buf *Buffer) error {
 	if handler.async {
 		// Note: reqVal is safe to hand off, because it was fully decoded out of the receive buffer
 		go func() {
+			defer c.recoverAndClose()
+
 			err := c.respond(reqId, handler.fn, reqVal)
 			if err != nil {
 				logger.Error().
@@ -684,6 +617,9 @@ func makeMsgHandler[M any](handler func(M)) MessageHandlerFunc {
 }
 
 func (c *Client[S, C]) doRpc(req any, timeout time.Duration) (any, error) {
+	// Note: The response can only come back over the connection that we send on, so once that's lost there is nothing to wait for
+	disconnected := c.sock.Disconnected()
+
 	sendBuf := sendBufPool.Get().(*Buffer)
 	sendBuf.Reset()
 
@@ -707,6 +643,18 @@ func (c *Client[S, C]) doRpc(req any, timeout time.Duration) (any, error) {
 	select {
 	case rpcResp := <-respChan:
 		return rpcResp, nil
+	case <-disconnected:
+		// Note: The response may have made it in right before the connection was lost
+		select {
+		case rpcResp := <-respChan:
+			return rpcResp, nil
+		default:
+		}
+
+		if c.sock.Closed() {
+			return nil, net.ErrClosed
+		}
+		return nil, net.ErrDisconnected
 	case <-time.After(timeout):
 		return nil, ErrTimeout
 	}
@@ -721,8 +669,6 @@ func (c *Client[S, C]) doMsg(msg any) (int, error) {
 
 	err := c.clientDef.Requests.Serialize(sendBuf, msg)
 	if err != nil { return 0, err }
-
-	// println("Envoy.doMsg: ", len(sendBuf.Bytes()))
 
 	// Send over socket
 	// TODO - check that n is correct?

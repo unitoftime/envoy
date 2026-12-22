@@ -38,12 +38,7 @@ type ServerResp struct {
 
 type TestService struct {
 }
-func (s *TestService) HandleMsg(r ServerMsg) {
-	fmt.Println("HandleMsg: ", r)
-}
-
 func (s *TestService) DoThing(r ServerReq) ServerResp {
-	fmt.Println("DoThing: ", r)
 	return ServerResp{
 		r.Val + 1,
 	}
@@ -61,72 +56,79 @@ type ClientResp struct {
 type TestServiceClient struct {
 }
 func (s *TestServiceClient) ClientDoThing(r ClientReq) ClientResp {
-	fmt.Println("ClientDoThing: ", r)
 	return ClientResp{
 		r.Val + 100,
 	}
 }
 
-func TestMain(t *testing.T) {
+func TestRpc(t *testing.T) {
 	interfaceDef := NewInterfaceDef[TestServiceApiStruct, TestServiceClientApiStruct]()
 
+	listenConfig := net.ListenConfig{
+		Url: "tcp://localhost:0",
+	}
+	listener, err := listenConfig.Listen()
+	if err != nil { t.Fatal(err) }
+	defer listener.Close()
+
 	// Server
+	serverErr := make(chan error, 1)
+	received := make(chan ServerMsg, 1)
 	go func() {
-		listenConfig := net.ListenConfig{
-			Url: "tcp://localhost:8000",
-		}
-		listener, err := listenConfig.Listen()
-		if err != nil { panic(err) }
-
-		for {
+		serverErr <- func() error {
 			sock, err := listener.Accept()
-			if err != nil { panic(err) }
-
-			client := interfaceDef.NewServer(nil)
+			if err != nil { return err }
 
 			ts := &TestService{}
-			client.Handler.DoThing.Register(ts.DoThing)
-			client.Handler.HandleMsg.Register(ts.HandleMsg)
-			// call := NewCall(client, client.Call.ClientDoThing)
+			server := interfaceDef.NewServer(nil)
+			server.Handler.DoThing.Register(ts.DoThing)
+			server.Handler.HandleMsg.Register(func(msg ServerMsg) { received <- msg })
+			server.Connect(sock)
 
-			client.Connect(sock)
+			resp, err := server.Call.ClientDoThing.Call(ClientReq{1})
+			if err != nil { return err }
+			if resp.Val != 101 { return fmt.Errorf("wrong client response: %v", resp) }
 
-			resp, err := client.Call.ClientDoThing.Call(ClientReq{1})
-			// resp, err := call.Do(ClientReq{1})
-			if err != nil { panic(err) }
-			fmt.Println("ClientDoThingResp: ", resp)
-		}
+			<-server.Done() // The server's side closes once the client is gone
+			return nil
+		}()
 	}()
 
-	dialConfig := net.DialConfig{
-		Url: "tcp://localhost:8000",
-	}
-	sock := dialConfig.Dial()
+	// Client
+	sock := net.NewDialSocket(net.TcpDialer{
+		Url: "tcp://" + listener.Addr().String(),
+	})
 
 	ts := &TestServiceClient{}
-
 	client := interfaceDef.NewClient(nil)
 	client.Handler.ClientDoThing.Register(ts.ClientDoThing)
 	client.Connect(sock)
 
-	// call := NewCall(client, client.Call.DoThing)
-	// msgCall := NewMessage(client, client.Call.HandleMsg)
-
-	fmt.Println(client)
-
-	time.Sleep(1 * time.Second)
-
-	err := client.Call.HandleMsg.Send(ServerMsg{9})
-	// err := msgCall.Send(ServerMsg{9})
-	if err != nil { panic(err) }
+	err = sock.Wait()
+	if err != nil { t.Fatal(err) }
 
 	resp, err := client.Call.DoThing.Call(ServerReq{5})
-	// resp := client.MakeRequest(Req{5})
-	// resp, err := call.Do(ServerReq{5})
-	if err != nil { panic(err) }
-	fmt.Println("Resp: ", resp)
+	if err != nil { t.Fatal(err) }
+	if resp.Val != 6 { t.Fatalf("wrong server response: %v", resp) }
 
-	time.Sleep(1 * time.Second)
+	// Note: What was sent before a close still has to arrive
+	err = client.Call.HandleMsg.Send(ServerMsg{9})
+	if err != nil { t.Fatal(err) }
+	err = client.Close()
+	if err != nil { t.Fatal(err) }
+
+	select {
+	case msg := <-received:
+		if msg.Val != 9 { t.Fatalf("wrong message: %v", msg) }
+	case <-time.After(5 * time.Second):
+		t.Fatal("message never arrived")
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil { t.Fatal(err) }
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never closed")
+	}
 }
 
 

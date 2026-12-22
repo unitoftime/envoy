@@ -3,12 +3,11 @@ package net
 import (
 	"context"
 	"crypto/tls"
-	"io"
-	"net"
 )
 
 // A webtransport pipe is one session carrying one bidirectional stream. The stream is reliable and ordered, and we frame it into messages.
 // Unlike webrtc there is no signaling, ICE, DTLS or SCTP underneath, just a QUIC connection
+// Closing a session discards whatever its stream hasn't delivered yet. So the side that closes only finishes its stream, and the other side closes the session once it has read to the end of it
 
 type WebTransportDialer struct {
 	Url string
@@ -32,33 +31,6 @@ func (d WebTransportDialer) DialPipe(ctx context.Context) (Pipe, error) {
 	return pipe, nil
 }
 
-// The session and its stream, which each platform provides
-type wtStream interface {
-	io.ReadWriter
-	Close() error // Closes the whole session
-	LocalAddr() net.Addr
-	RemoteAddr() net.Addr
-}
-
-type wtPipe struct {
-	wtStream
-	framer *framer
-}
-func newWtPipe(stream wtStream) *wtPipe {
-	return &wtPipe{
-		wtStream: stream,
-		framer: newFramer(stream),
-	}
-}
-
-func (p *wtPipe) Transport() string {
-	return "webtransport"
-}
-
-func (p *wtPipe) Read(b []byte) (int, error) {
-	return p.framer.Read(b)
-}
-
-func (p *wtPipe) Write(b []byte) (int, error) {
-	return p.framer.Write(b)
+func newWtPipe(stream rawConn) Pipe {
+	return newFramedPipe(stream, "webtransport")
 }

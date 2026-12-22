@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -35,90 +34,30 @@ func wtQuicConfig() *quic.Config {
 	}
 }
 
-// A connection whose unsent writes grow past this is treated as dead
-const wtMaxPendingWrite = 4 << 20
-
-var errWtWriteBacklog = errors.New("envoy: webtransport connection fell too far behind on writes")
-
-// Writes are queued and sent by a writer goroutine, so that Write never waits on the network
-// Note: quic-go's Write waits whenever the congestion window is full, so without the queue every network hiccup stalls the writer (on a client, that's usually the frame). See runWriter
+// The session and its stream
 type quicStream struct {
 	*webtransport.Stream
 	session *webtransport.Session
-
-	writeMu sync.Mutex
-	pending []byte // Written, but not yet taken by the writer
-	writeErr error // Set once the writer fails, after which every write fails
-	pendingSignal chan struct{} // Wakes the writer when there is something pending
 }
 
-func newQuicStream(stream *webtransport.Stream, session *webtransport.Session) *quicStream {
-	s := &quicStream{
-		Stream: stream,
-		session: session,
-		pendingSignal: make(chan struct{}, 1),
-	}
-	go s.runWriter()
-	return s
+// Note: quic-go's Write waits whenever the congestion window is full, so the writes have to be queued
+func newQuicStream(stream *webtransport.Stream, session *webtransport.Session) rawConn {
+	return queueWrites(&quicStream{stream, session}, false)
 }
 
-// Queues b to be sent, in order with every other write
-func (s *quicStream) Write(b []byte) (int, error) {
-	s.writeMu.Lock()
-	if s.writeErr != nil {
-		err := s.writeErr
-		s.writeMu.Unlock()
-		return 0, err
+func (s *quicStream) Read(b []byte) (int, error) {
+	n, err := s.Stream.Read(b)
+	if err != nil {
+		s.Close() // The peer may be waiting on this, see drain
 	}
-	if len(s.pending) + len(b) > wtMaxPendingWrite {
-		s.writeMu.Unlock()
-		s.Close()
-		return 0, errWtWriteBacklog
-	}
-	s.pending = append(s.pending, b...)
-	s.writeMu.Unlock()
-
-	select {
-	case s.pendingSignal <- struct{}{}:
-	default: // The writer is already signaled
-	}
-	return len(b), nil
+	return n, err
 }
 
-// Sends everything that is pending, in one write, until the session closes
-// Note: The two buffers swap roles each time, so nothing is allocated once they have grown
-func (s *quicStream) runWriter() {
-	var sending []byte
-	for {
-		select {
-		case <-s.pendingSignal:
-		case <-s.session.Context().Done():
-			s.setWriteErr(net.ErrClosed)
-			return
-		}
-
-		s.writeMu.Lock()
-		sending, s.pending = s.pending, sending[:0]
-		s.writeMu.Unlock()
-		if len(sending) == 0 { continue }
-
-		_, err := s.Stream.Write(sending)
-		if err != nil {
-			s.setWriteErr(err)
-
-			// Note: The read side then fails too, which is how the socket finds out
-			s.Close()
-			return
-		}
-	}
-}
-
-// Makes every write from now on fail with err, because nothing is sending them anymore
-func (s *quicStream) setWriteErr(err error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.writeErr = err
-	s.pending = nil
+// Finishes the stream, and waits for the peer to close the session once it has read all of it
+func (s *quicStream) drain() {
+	err := s.Stream.Close()
+	if err != nil { return }
+	<-s.session.Context().Done()
 }
 
 // Note: Closing the session also closes its stream, which unblocks any read or write that is waiting on it
@@ -132,7 +71,7 @@ func (s *quicStream) RemoteAddr() net.Addr {
 	return s.session.RemoteAddr()
 }
 
-func dialWtStream(ctx context.Context, endpoint string, tlsConfig *tls.Config) (wtStream, error) {
+func dialWtStream(ctx context.Context, endpoint string, tlsConfig *tls.Config) (rawConn, error) {
 	transport := &webtransport.Transport{
 		TLSClientConfig: tlsConfig,
 		QUICConfig: wtQuicConfig(),
@@ -156,12 +95,9 @@ func dialWtStream(ctx context.Context, endpoint string, tlsConfig *tls.Config) (
 // - Listener
 // --------------------------------------------------------------------------------
 type wtListener struct {
+	acceptQueue
 	server *webtransport.Server
 	conn *net.UDPConn
-	pendingAccepts chan Socket
-
-	ctx context.Context // Canceled with the reason once the listener stops
-	cancel context.CancelCauseFunc
 }
 
 // Note: Webtransport only listens on UDP, so it can share a port number with a TCP listener, but not with the webrtc listener, which has its own UDP socket on its port
@@ -179,12 +115,9 @@ func newWebTransportListener(c *ListenConfig) (Listener, error) {
 		return nil, err
 	}
 
-	ctx, cancel := context.WithCancelCause(context.Background())
 	l := &wtListener{
+		acceptQueue: newAcceptQueue(),
 		conn: conn,
-		pendingAccepts: make(chan Socket),
-		ctx: ctx,
-		cancel: cancel,
 	}
 
 	originPatterns := c.OriginPatterns
@@ -255,15 +188,11 @@ func (l *wtListener) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	select {
-	case l.pendingAccepts <- newAcceptedSocket(pipe):
-	case <-l.ctx.Done():
-		pipe.Close()
-	}
+	l.push(pipe)
 }
 
 // Waits for the dialer to open its stream, see WebTransportDialer
-func acceptWtPipe(ctx context.Context, session *webtransport.Session) (*wtPipe, error) {
+func acceptWtPipe(ctx context.Context, session *webtransport.Session) (Pipe, error) {
 	ctx, cancel := context.WithTimeout(ctx, wtOpenTimeout)
 	defer cancel()
 
@@ -278,20 +207,12 @@ func acceptWtPipe(ctx context.Context, session *webtransport.Session) (*wtPipe, 
 	stream.SetReadDeadline(deadline)
 	_, err = pipe.Read(nil)
 	if err != nil {
+		pipe.Close()
 		return nil, err
 	}
 	stream.SetReadDeadline(time.Time{})
 
 	return pipe, nil
-}
-
-func (l *wtListener) Accept() (Socket, error) {
-	select {
-	case sock := <-l.pendingAccepts:
-		return sock, nil
-	case <-l.ctx.Done():
-		return nil, context.Cause(l.ctx)
-	}
 }
 
 // Note: This also closes every connection that was accepted from this listener

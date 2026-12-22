@@ -5,10 +5,10 @@ import (
 	"reflect"
 	"errors"
 	"encoding/binary"
-
-	// "github.com/unitoftime/binary"
+	"math"
 )
 
+var ErrBufferEmpty = errors.New("buffer has nothing left to read")
 var ErrUvarintCorrupted = errors.New("failed to read uvarint is corrupted")
 
 type Buffer struct {
@@ -34,20 +34,26 @@ func (b *Buffer) Reset() {
 	b.buf = b.buf[:0]
 }
 
-// Retursn all of the bytes in the buffer
+// Returns all of the bytes in the buffer
 func (b *Buffer) Bytes() []byte {
 	return b.buf
 }
 
-func (b *Buffer) ReadUint8() uint8 {
-	if len(b.buf) < 1 { panic("AA") }
+func (b *Buffer) ReadUint8() (uint8, error) {
+	if b.off >= len(b.buf) {
+		return 0, ErrBufferEmpty
+	}
 	ret := b.buf[b.off]
 	b.off += 1
-	return ret
+	return ret, nil
 }
 func (b *Buffer) ReadUint32() (uint32, error) {
 	v, err := b.ReadUint64()
-	return uint32(v), err
+	if err != nil { return 0, err }
+	if v > math.MaxUint32 {
+		return 0, ErrUvarintCorrupted
+	}
+	return uint32(v), nil
 }
 func (b *Buffer) ReadUint64() (uint64, error) {
 	ret, n := binary.Uvarint(b.buf[b.off:])
@@ -66,36 +72,6 @@ func (b *Buffer) WriteUint32(v uint32) *Buffer {
 	return b
 }
 
-
-
-// type Union struct {
-// 	value any
-// }
-// func (u Union) GetRawValue() any {
-// 	return u.value
-// }
-// func (u *Union) PutRawValue(v any) {
-// 	u.value = v
-// }
-
-// type Union struct {
-// 	tag uint64
-// 	hidden Er
-// }
-
-// func (u *Union) EncodeCod(buf *Buffer) {
-// 	buf.WriteUint64(u.tag)
-// 	buf.Wr
-// }
-
-// func (u *Union) DecodeCod(buf *Buffer) error {
-
-// }
-
-// type Union struct {
-// 	Type uint8
-// 	Payload []byte
-// }
 
 type NewEncoder interface {
 	EncodeCod([]byte) []byte
@@ -140,102 +116,22 @@ func ptrToVal(valPtr any) any {
 	return reflect.Indirect(reflect.ValueOf(valPtr)).Interface()
 }
 
-// func (u *UnionBuilder) Make(buf *Buffer, val any) error {
-// 	typeStr := reflect.TypeOf(val)
-// 	typeId, ok := u.types[typeStr]
-// 	if !ok {
-// 		return fmt.Errorf("Unknown Type: %T", val)
-// 	}
-
-// 	// TODO - can optimize the double serialize
-// 	serializedVal, err := binary.Marshal(val)
-// 	if err != nil { return err } // TODO: get rid of
-// 	// fmt.Printf("%T: %d\n", val, len(serializedVal))
-
-// 	buf.WriteUint8(typeId)
-// 	buf.WriteByteSlice(serializedVal)
-
-// 	return nil
-// }
-// func (u *UnionBuilder) Make(val any) (Union, error) {
-// 	typeStr := reflect.TypeOf(val)
-// 	typeId, ok := u.types[typeStr]
-// 	if !ok {
-// 		return Union{}, fmt.Errorf("Unknown Type: %T", val)
-// 	}
-
-// 	// TODO - can optimize the double serialize
-// 	serializedVal, err := binary.Marshal(val)
-// 	if err != nil {
-// 		return Union{}, err
-// 	}
-// 	// fmt.Printf("%T: %d\n", val, len(serializedVal))
-
-// 	union := Union{
-// 		Type: typeId,
-// 		Payload: serializedVal,
-// 	}
-// 	return union, nil
-// }
-
-// func (u *UnionBuilder) Unmake(union Union) (any, error) {
-// 	idx := int(union.Type)
-// 	if idx >= len(u.impl) {
-// 		return nil, fmt.Errorf("Unknown message opcode %d max: %d", idx, len(u.impl)-1)
-// 	}
-// 	val := u.impl[idx]
-// 	valPtr := valToPtr(val)
-
-// 	err := binary.Unmarshal(union.Payload, valPtr)
-
-// 	return ptrToVal(valPtr), err
-// }
-
 func (u *UnionBuilder) Serialize(buf *Buffer, val any) error {
-	// union, err := u.Make(val)
-	// if err != nil {
-	// 	return err
-	// }
-
-	// dat, err := binary.Marshal(union)
-	// if err != nil { return err }
-	// buf.WriteByteSlice(dat)
-	// return nil
-
 	typeStr := reflect.TypeOf(val)
 	typeId, ok := u.types[typeStr]
 	if !ok {
 		return fmt.Errorf("Unknown Type: %T", val)
 	}
 
-	// serializedVal, err := binary.Marshal(val)
-	// if err != nil { return err } // TODO: get rid of
-	// fmt.Printf("%T: %d\n", val, len(serializedVal))
-
 	buf.WriteUint8(typeId)
-	// buf.WriteByteSlice(serializedVal)
-
 	buf.buf = val.(NewEncoder).EncodeCod(buf.buf)
-
-	// buf.WriteAny(val)
 
 	return nil
 }
 
 func (u *UnionBuilder) Deserialize(buf *Buffer) (any, error) {
-	// dat, err := buf.ReadByteSlice()
-	// if err != nil { return nil, err }
-
-	// union := Union{}
-	// err = binary.Unmarshal(dat, &union)
-	// if err != nil { return nil, err }
-
-	// return u.Unmake(union)
-
-	typeId := buf.ReadUint8()
-	// if err != nil { return nil, err }
-	// dat, err := buf.ReadByteSlice()
-	// if err != nil { return nil, err }
+	typeId, err := buf.ReadUint8()
+	if err != nil { return nil, err }
 
 	idx := int(typeId)
 	if idx >= len(u.impl) {
@@ -248,8 +144,5 @@ func (u *UnionBuilder) Deserialize(buf *Buffer) (any, error) {
 	if err != nil { return nil, err }
 	buf.off += n
 
-	// err = binary.Unmarshal(dat, valPtr)
-	// err := buf.ReadAny(valPtr)
-
-	return ptrToVal(valPtr), err
+	return ptrToVal(valPtr), nil
 }

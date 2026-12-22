@@ -21,7 +21,7 @@ func (d WebRtcDialer) DialPipe(ctx context.Context) (Pipe, error) {
 		return nil, err
 	}
 
-	return pipeWrapper{conn, "webrtc"}, nil
+	return messagePipe{conn, "webrtc"}, nil
 }
 
 // Dials the same listener over websockets, which it also serves for dialers that can't connect with webrtc. See FallbackDialer
@@ -61,16 +61,12 @@ func (l *rtcListener) Accept() (Socket, error) {
 		return nil, err
 	}
 
-	pipe := pipeWrapper{
-		Conn: c,
-		transport: "webrtc",
-	}
 	_, isRtc := c.(*rtcnet.Conn)
 	if !isRtc {
-		pipe.transport = "wss"
+		return newAcceptedSocket(newWsPipe(c)), nil // The dialer fell back to websockets
 	}
 
-	return newAcceptedSocket(pipe), nil
+	return newAcceptedSocket(messagePipe{c, "webrtc"}), nil
 }
 func (l *rtcListener) Close() error {
 	return l.listener.Close()

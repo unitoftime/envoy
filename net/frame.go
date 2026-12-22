@@ -73,3 +73,29 @@ func (f *framer) Write(b []byte) (int, error) {
 
 	return len(b), nil
 }
+
+// A pipe over a connection that carries a stream of bytes, which we frame into messages
+type framedPipe struct {
+	rawConn
+	framer *framer
+	transport string
+}
+func newFramedPipe(conn rawConn, transport string) *framedPipe {
+	return &framedPipe{
+		rawConn: conn,
+		framer: newFramer(conn),
+		transport: transport,
+	}
+}
+
+func (p *framedPipe) Transport() string {
+	return p.transport
+}
+
+func (p *framedPipe) Read(b []byte) (int, error) {
+	return p.framer.Read(b)
+}
+
+func (p *framedPipe) Write(b []byte) (int, error) {
+	return p.framer.Write(b)
+}

@@ -1,6 +1,7 @@
 package net
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -12,81 +13,131 @@ import (
 	"sync/atomic"
 )
 
-// The longest a single dial can take. Dialers that want to give up sooner bound themselves, see FallbackDialer
-const dialTimeout = 30 * time.Second
+const (
+	dialTimeout = 30 * time.Second // The longest a single dial can take. Dialers that want to give up sooner bound themselves, see FallbackDialer
+	redialInterval = 1 * time.Second // The fastest that a socket redials
+)
 
 // --------------------------------------------------------------------------------
 // - Transport based sockets
 // --------------------------------------------------------------------------------
-type PipeSocket struct {
-	dialer Dialer // The config used for redialing, if nil, then the socket cant reconnect
 
-	pipe Pipe         // The underlying network connection to send and receive on
+// One pipe of a socket, from when it connects until it's lost. A socket that reconnects gets a new one, so an error only ever affects the connection it came from
+type connection struct {
+	pipe Pipe
 
 	// Note: Framed pipes (tcp, webtransport) need their writes, and their reads, to never overlap. See framer
-	sendMut sync.Mutex    // The mutex for multiple threads writing at the same time
-	recvMut sync.Mutex    // The mutex for multiple threads reading at the same time
+	sendMut sync.Mutex
+	recvMut sync.Mutex
 
-	closeOnce sync.Once   // To ensure we only close once
-	closed atomic.Bool    // Used to indicate that the user has requested to close this ClientConn
-	connected atomic.Bool // Used to indicate that the underlying connection is still active
+	closeOnce sync.Once
+	lost chan struct{} // Closed once the connection is lost
+}
 
-	redialMu sync.Mutex     // For protecting the redial timer
-	redialTimer *time.Timer // Tracks the redial timer
+func (c *connection) alive() bool {
+	if c == nil { return false }
+	select {
+	case <-c.lost:
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *connection) close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		close(c.lost)
+		err = c.pipe.Close()
+	})
+	return err
+}
+
+type PipeSocket struct {
+	dialer Dialer // Used for redialing. If nil, then the socket can't reconnect and closes once its connection is lost
+
+	ctx context.Context // Canceled once the socket is closed
+	cancel context.CancelFunc
+
+	mu sync.Mutex // Guards connecting against a concurrent Close
+	changed *sync.Cond // Signaled when the socket connects or closes
+	conn atomic.Pointer[connection] // The latest connection, which may already be lost. Nil until the first one
 
 	ingress atomic.Int64
 	egress atomic.Int64
-	transport string // TODO: This is currently only available from the listener side
 }
 
-func newGlobalSocket() *PipeSocket {
-	sock := PipeSocket{
+func newPipeSocket(dialer Dialer) *PipeSocket {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &PipeSocket{
+		dialer: dialer,
+		ctx: ctx,
+		cancel: cancel,
 	}
-	return &sock
-}
-
-// Creates a socket spawned by a dialer (as opposed to a listener). These sockets can reconnect.
-func newDialSocket(dialer Dialer) *PipeSocket {
-	sock := newGlobalSocket()
-	sock.dialer = dialer
-	return sock
+	s.changed = sync.NewCond(&s.mu)
+	return s
 }
 
 // Creates a socket spawned by a listener (as opposed to a dialer). These sockets can't reconnect, the dialer-side socket must reconnect by redialing the listener and getting re-accepted.
 func newAcceptedSocket(pipe Pipe) *PipeSocket {
-	sock := newGlobalSocket()
-	sock.transport = pipe.Transport()
-	sock.connectTransport(pipe)
-
+	sock := newPipeSocket(nil)
+	sock.connect(pipe)
 	return sock
 }
 
-func (s *PipeSocket) connectTransport(pipe Pipe) {
-	if s.connected.Load() {
-		panic("Error: This shouldn't happen")
-		// return // Skip as we are already connected
+// Makes the pipe the socket's connection. If the socket was closed in the meantime then the pipe is closed too
+func (s *PipeSocket) connect(pipe Pipe) *connection {
+	conn := &connection{
+		pipe: pipe,
+		lost: make(chan struct{}),
 	}
 
-	// TODO - close old transport?
-	// TODO - ensure that we aren't already connected?
-	s.pipe = pipe
-	s.connected.Store(true)
-	s.transport = pipe.Transport()  // TOOD: Is this thread safe?
+	s.mu.Lock()
+	closed := s.Closed()
+	if !closed {
+		s.conn.Store(conn)
+		s.changed.Broadcast()
+	}
+	s.mu.Unlock()
+
+	if closed {
+		conn.close()
+	}
+	return conn
 }
 
-func (s *PipeSocket) disconnectTransport() error {
-	// We have already disconnected the transport
-	if !s.connected.Load() {
-		return nil
+// Drops a connection that failed
+func (s *PipeSocket) disconnect(conn *connection) {
+	if s.dialer == nil {
+		s.Close()
+		return
 	}
-	s.connected.Store(false)
-	s.transport = "" // TOOD: Is this thread safe?
+	conn.close()
+}
 
-	if s.pipe != nil {
-		return s.pipe.Close()
+// Keeps the socket connected until it's closed
+func (s *PipeSocket) runDialer() {
+	// Note: The ticker holds onto one tick, so a connection that lasted a while is redialed right away, but one that keeps failing is paced
+	ticker := time.NewTicker(redialInterval)
+	defer ticker.Stop()
+
+	for !s.Closed() {
+		ctx, cancel := context.WithTimeout(s.ctx, dialTimeout)
+		pipe, err := s.dialer.DialPipe(ctx)
+		cancel()
+		if err == nil {
+			<-s.connect(pipe).lost
+		} else if !s.Closed() {
+			logger.Error().
+				Err(err).
+				Msg("Envoy.Pipesocket failed to dial")
+		}
+
+		select {
+		case <-ticker.C:
+		case <-s.ctx.Done():
+		}
 	}
-
-	return nil
 }
 
 func (s *PipeSocket) ReadEgress() int64 {
@@ -95,184 +146,124 @@ func (s *PipeSocket) ReadEgress() int64 {
 func (s *PipeSocket) ReadIngress() int64 {
 	return s.ingress.Swap(0)
 }
+
+// Returns the transport of the current connection, or an empty string if there isn't one
 func (s *PipeSocket) Transport() string {
-	return s.transport
+	conn := s.conn.Load()
+	if !conn.alive() { return "" }
+	return conn.pipe.Transport()
 }
 
+// The address of a socket that hasn't connected yet
+var unknownAddr = textAddr{"unknown", "unknown"}
+
+// Note: These keep reporting the last connection after it's lost
 func (s *PipeSocket) LocalAddr() net.Addr {
-	return s.pipe.LocalAddr()
+	conn := s.conn.Load()
+	if conn == nil { return unknownAddr }
+	return conn.pipe.LocalAddr()
 }
 func (s *PipeSocket) RemoteAddr() net.Addr {
-	return s.pipe.RemoteAddr()
+	conn := s.conn.Load()
+	if conn == nil { return unknownAddr }
+	return conn.pipe.RemoteAddr()
 }
 
 func (s *PipeSocket) Connected() bool {
-	return s.connected.Load()
+	return s.conn.Load().alive()
 }
 
 func (s *PipeSocket) Closed() bool {
-	return s.closed.Load()
+	return s.ctx.Err() != nil
+}
+
+func (s *PipeSocket) Done() <-chan struct{} {
+	return s.ctx.Done()
+}
+
+var closedChan = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+func (s *PipeSocket) Disconnected() <-chan struct{} {
+	conn := s.conn.Load()
+	if conn == nil { return closedChan }
+	return conn.lost
+}
+
+func (s *PipeSocket) Wait() error {
+	if s.Connected() { return nil }
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !s.Closed() {
+		if s.Connected() { return nil }
+		s.changed.Wait()
+	}
+	return ErrClosed
 }
 
 func (s *PipeSocket) Close() error {
-	var closeErr error
-	s.closeOnce.Do(func() {
-		s.closed.Store(true)
+	s.mu.Lock()
+	s.cancel()
+	s.changed.Broadcast()
+	conn := s.conn.Load() // Note: Nothing can connect after this, see connect
+	s.mu.Unlock()
 
-		s.redialMu.Lock()
-		defer s.redialMu.Unlock()
-		if s.redialTimer != nil {
-			s.redialTimer.Stop()
-		}
+	if conn == nil { return nil }
+	return conn.close()
+}
 
-		closeErr = s.disconnectTransport()
-	})
-
-	return closeErr
+// Returns the connection to use, or the reason that there isn't one
+func (s *PipeSocket) current() (*connection, error) {
+	conn := s.conn.Load()
+	if conn.alive() { return conn, nil }
+	if s.Closed() { return nil, ErrClosed }
+	return nil, ErrDisconnected
 }
 
 func (s *PipeSocket) Write(dat []byte) (int, error) {
-	if s.Closed() {
-		return 0, ErrClosed
-	}
+	conn, err := s.current()
+	if err != nil { return 0, err }
 
-	if !s.Connected() {
-		return 0, ErrDisconnected
-	}
-	// TODO: is this mutex needed anymore?
-	s.sendMut.Lock()
-	defer s.sendMut.Unlock()
+	conn.sendMut.Lock()
+	defer conn.sendMut.Unlock()
 
 	// TODO - error if n not big enough
-	n, err := s.pipe.Write(dat)
+	n, err := conn.pipe.Write(dat)
 	if err != nil {
-		s.disconnectTransport()
-
-		err = errors.Join(ErrNetwork, err)
-		// err = fmt.Errorf("%w: %s", ErrNetwork, err)
-		return 0, err
+		s.disconnect(conn)
+		return 0, errors.Join(ErrNetwork, err)
 	}
 	s.egress.Add(int64(n))
 	return n, nil
 }
 
 func (s *PipeSocket) Read(buf []byte) (int, error) {
-	if s.Closed() {
-		return 0, ErrClosed
-	}
+	conn, err := s.current()
+	if err != nil { return 0, err }
 
-	if !s.Connected() {
-		return 0, ErrDisconnected
-	}
-
-	// TODO: is this mutex needed anymore?
-	s.recvMut.Lock()
-	defer s.recvMut.Unlock()
+	conn.recvMut.Lock()
+	defer conn.recvMut.Unlock()
 
 	// TODO - error if buffer wasn't big enough
-	n, err := s.pipe.Read(buf)
+	n, err := conn.pipe.Read(buf)
 	if err != nil {
-		s.disconnectTransport()
-		// TODO - use new go 1.20 errors.Join() function
+		s.disconnect(conn)
 		if errors.Is(err, io.EOF) {
 			return 0, err
 		}
-
-		err = errors.Join(ErrNetwork, err)
-		// err = fmt.Errorf("%w: %s", ErrNetwork, err)
-		return 0, err
+		return 0, errors.Join(ErrNetwork, err)
+	}
+	if s.Closed() {
+		return 0, ErrClosed // Note: The pipe can still read for a moment after we close, while it delivers its last writes
 	}
 	s.ingress.Add(int64(n))
 
 	return n, nil
-	// if n <= 0 { return nil } // There was no message, and no error (likely a keepalive)
-	// return nil
 }
-
-// func (s *PipeSocket) Wait() {
-// 	for {
-// 		if s.connected.Load() {
-// 			return
-// 		}
-// 		// fmt.Println("PipeSocket.Wait()")
-// 		time.Sleep(1 * time.Nanosecond)
-// 	}
-// }
-
-func (s *PipeSocket) triggerRedial(dur time.Duration) {
-	s.redialMu.Lock()
-	defer s.redialMu.Unlock()
-	s.redialTimer = time.AfterFunc(dur, s.redial)
-}
-
-func (s *PipeSocket) redial() {
-	if s.dialer == nil { return } // If socket cant dial, then skip
-	if s.Closed() { return } // If socket is closed, then never reconnect
-
-	go func() {
-		// TODO - I'd like this to be more on-demand
-		// Trigger the next redial attempt
-		defer func() {
-			// s.redialTimer = time.AfterFunc(1 * time.Second, s.redial)
-			s.triggerRedial(1 * time.Second)
-		}()
-
-		if s.connected.Load() {
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		trans, err := s.dialer.DialPipe(ctx)
-		cancel()
-		if err != nil {
-			logger.Error().
-				Err(err).
-				Msg("Envoy.Pipesocket failed to dial")
-			return
-		}
-
-		// fmt.Println("Socket Reconnected")
-		s.connectTransport(trans)
-	}()
-}
-
-// func (s *PipeSocket) continuallyRedial() {
-// 	attempt := 1
-// 	const sleepBase = 100 * time.Millisecond // TODO - Tweakable?
-// 	const maxSleep = 10 * time.Second // TODO - Tweakable?
-
-// 	sleepDur := sleepBase
-// 	for {
-// 		if s.Closed() { return } // If socket is closed, then never reconnect
-
-// 		if s.Connected() {
-// 			// If socket is already connected, then just sleep
-// 			// TODO - for some weird reason, if I dont have a sleep here my game has frame stutters on firefox. I think there's something in here which is making go "give control back" to JS. which makes frames not complete. I haven't been able to pin down exactly where the issue is:
-// 			// Relevant: https://github.com/golang/go/issues/27894
-// 			// Note: Maybe wasm threads fixes this?
-// 			// time.Sleep(redialHack())
-// 			// time.Sleep(1 * time.Nanosecond)
-// 			time.Sleep(redialHackDur)
-// 			continue
-// 		}
-
-// 		trans, err := s.dialConfig.dialPipe()
-// 		if err != nil {
-// 			fmt.Printf("Socket Reconnect attempt %d - Waiting %s. Error: %s\n", attempt, sleepDur, err)
-// 			time.Sleep(sleepDur)
-
-// 			// TODO - Tweakable Math?
-// 			sleepDur = 2 * sleepDur
-// 			if sleepDur > maxSleep {
-// 				sleepDur = maxSleep
-// 			}
-
-// 			attempt++
-// 			continue
-// 		}
-// 		s.connectTransport(trans)
-// 	}
-// }
 
 // --------------------------------------------------------------------------------
 // - Packetloss code
@@ -281,28 +272,21 @@ type SimSocket struct {
 	Socket
 
 	Packetloss float64    // This is the probability that the packet will be lossed for every send/recv
-	MinDelay time.Duration // This is the min delay added to every packet sent or recved
-	MaxDelay time.Duration // This is the max delay added to every packet sent or recved
-	sendDelayErr, recvDelayErr chan error
-	recvDelayMsg chan any
-	// recvThreadCount int
+	MinDelay time.Duration // This is the min delay added to every packet sent
+	MaxDelay time.Duration // This is the max delay added to every packet sent
+	sendDelayErr chan error
 }
 
 func NewSimSocket(s Socket) *SimSocket {
 	return &SimSocket{
 		Socket: s,
-
-		sendDelayErr: make(chan error, 10),
-		recvDelayMsg: make(chan any, 10),
-		recvDelayErr: make(chan error, 10),
+		sendDelayErr: make(chan error, 1),
 	}
 }
 
-
 func (s *SimSocket) Write(buf []byte) (int, error) {
 	if rand.Float64() < s.Packetloss {
-		// fmt.Println("SEND DROPPING PACKET")
-		return 0, nil
+		return len(buf), nil // Note: The sender can't tell that a packet was lost
 	}
 
 	if s.MaxDelay <= 0 {
@@ -310,68 +294,31 @@ func (s *SimSocket) Write(buf []byte) (int, error) {
 	}
 
 	// Else send with delay
-	go func() {
-		r := rand.Float64()
-		delay := time.Duration(1_000_000_000 * r * ((s.MaxDelay-s.MinDelay).Seconds())) + s.MinDelay
-		// fmt.Println("SendDelay: ", delay)
-		time.Sleep(delay)
-		_, err := s.Socket.Write(buf)
+	dat := bytes.Clone(buf) // The caller reuses its buffer once we return
+	delay := s.MinDelay + time.Duration(rand.Float64() * float64(s.MaxDelay - s.MinDelay))
+	time.AfterFunc(delay, func() {
+		_, err := s.Socket.Write(dat)
 		if err != nil {
-			s.sendDelayErr <- err
+			select {
+			case s.sendDelayErr <- err:
+			default: // There is already an error waiting to be returned
+			}
 		}
-	}()
+	})
 
 	select {
 	case err := <-s.sendDelayErr:
 		return 0, err
 	default:
-		return len(buf), nil // TODO - meh, how to get n out?
+		return len(buf), nil
 	}
 }
 
+// TODO - Add delay to recv
 func (s *SimSocket) Read(buf []byte) (int, error) {
 	if rand.Float64() < s.Packetloss {
-		// fmt.Println("RECV DROPPING PACKET")
 		return 0, nil
 	}
 
 	return s.Socket.Read(buf)
 }
-
-// Code to add delayto recv
-	// TODO - fix this
-	// if s.MaxDelay <= 0 {
-	// 	return s.recv()
-	// }
-
-	// for {
-	// 	if s.recvThreadCount > 100 {
-	// 		break
-	// 	}
-	// 	s.recvThreadCount++ // TODO - not thread safe
-	// 	go func() {
-	// 		msg, err := s.recv()
-
-	// 		r := rand.Float64()
-	// 		delay := time.Duration(1_000_000_000 * r * ((s.MaxDelay-s.MinDelay).Seconds())) + s.MinDelay
-	// 		fmt.Println("RecvDelay: ", delay)
-	// 		time.Sleep(delay)
-
-	// 		s.recvThreadCount--
-	// 		if err != nil {
-	// 			s.recvDelayErr <- err
-	// 		} else {
-	// 			fmt.Println("Recv: ", msg, err)
-	// 			s.recvDelayMsg <- msg
-	// 		}
-	// 	}()
-	// }
-
-	// select {
-	// case err := <-s.recvDelayErr:
-	// 	return nil, err
-	// default:
-	// 	msg := <-s.recvDelayMsg
-	// 	fmt.Println("RETURNING")
-	// 	return msg, nil
-	// }

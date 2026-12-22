@@ -11,20 +11,14 @@ import (
 	"io"
 	"net"
 	"syscall/js"
+	"time"
 )
 
 func newWebTransportListener(c *ListenConfig) (Listener, error) {
 	return nil, errors.New("envoy: listening for webtransport is not supported in the browser")
 }
 
-// Note: The browser doesn't tell us the addresses of a session
-type wtAddr string
-func (a wtAddr) Network() string {
-	return "webtransport"
-}
-func (a wtAddr) String() string {
-	return string(a)
-}
+const wtCloseTimeout = 5 * time.Second // How long a closing session gets to deliver what was already written
 
 // Blocks until the promise settles
 func await(promise js.Value) (js.Value, error) {
@@ -56,13 +50,13 @@ func await(promise js.Value) (js.Value, error) {
 type jsStream struct {
 	session js.Value
 	reader, writer js.Value
-	addr wtAddr
+	addr net.Addr // Note: The browser doesn't tell us the addresses of a session, so this is the url we dialed
 
 	unread js.Value // The rest of the last chunk the reader gave us, which is rarely the size that Read was asked for
 	unreadLen int
 }
 
-func dialWtStream(ctx context.Context, url string, tlsConfig *tls.Config) (wtStream, error) {
+func dialWtStream(ctx context.Context, url string, tlsConfig *tls.Config) (rawConn, error) {
 	session, err := newJsWebTransport(url)
 	if err != nil {
 		return nil, err
@@ -93,7 +87,7 @@ func dialWtStream(ctx context.Context, url string, tlsConfig *tls.Config) (wtStr
 		session: session,
 		reader: stream.Get("readable").Call("getReader"),
 		writer: stream.Get("writable").Call("getWriter"),
-		addr: wtAddr(url),
+		addr: textAddr{"webtransport", url},
 	}, nil
 }
 
@@ -117,9 +111,11 @@ func (s *jsStream) Read(b []byte) (int, error) {
 	for s.unreadLen == 0 {
 		res, err := await(s.reader.Call("read"))
 		if err != nil {
+			s.session.Call("close")
 			return 0, err
 		}
 		if res.Get("done").Bool() {
+			s.session.Call("close") // The peer is waiting on this, see Close
 			return 0, io.EOF
 		}
 
@@ -154,9 +150,18 @@ func (s *jsStream) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Note: Closing the session also errors its stream, which unblocks any read or write that is waiting on it
+// Finishes the stream, and closes the session if the peer doesn't after reading all of it
+// Note: Doesn't wait for that to happen, but it's bounded by wtCloseTimeout. Closing the session also errors its stream, which unblocks any read that is waiting on it
 func (s *jsStream) Close() error {
-	s.session.Call("close")
+	s.writer.Call("close").Call("catch", jsIgnoreRejection)
+
+	go func() {
+		timer := time.AfterFunc(wtCloseTimeout, func() {
+			s.session.Call("close")
+		})
+		defer timer.Stop()
+		await(s.session.Get("closed"))
+	}()
 	return nil
 }
 

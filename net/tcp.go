@@ -14,19 +14,11 @@ func (d TcpDialer) DialPipe(ctx context.Context) (Pipe, error) {
 	return dialTcp(ctx, host)
 }
 
-// A tcp connection, framed into messages
-type tcpPipe struct {
-	conn net.Conn
-	framer *framer
-}
-func newTcpPipe(conn net.Conn) *tcpPipe {
-	return &tcpPipe{
-		conn: conn,
-		framer: newFramer(conn),
-	}
+func newTcpPipe(conn net.Conn) Pipe {
+	return newFramedPipe(queueWrites(conn, false), "tcp")
 }
 
-func dialTcp(ctx context.Context, host string) (*tcpPipe, error) {
+func dialTcp(ctx context.Context, host string) (Pipe, error) {
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp", host)
 	if err != nil {
@@ -34,28 +26,6 @@ func dialTcp(ctx context.Context, host string) (*tcpPipe, error) {
 	}
 
 	return newTcpPipe(conn), nil
-}
-
-func (t *tcpPipe) Transport() string {
-	return "tcp"
-}
-func (s *tcpPipe) LocalAddr() net.Addr {
-	return s.conn.LocalAddr()
-}
-func (s *tcpPipe) RemoteAddr() net.Addr {
-	return s.conn.RemoteAddr()
-}
-
-func (t *tcpPipe) Read(b []byte) (int, error) {
-	return t.framer.Read(b)
-}
-
-func (t *tcpPipe) Write(b []byte) (int, error) {
-	return t.framer.Write(b)
-}
-
-func (t *tcpPipe) Close() error {
-	return t.conn.Close()
 }
 
 type TcpListener struct {
